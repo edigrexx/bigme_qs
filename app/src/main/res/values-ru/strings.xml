@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="preset_off">Выключена</string>
+    <string name="preset_day">День</string>
+    <string name="preset_night">Ночь</string>
+    <string name="preset_evening">Вечер</string>
+    <string name="preset_manual">Ручной</string>
+
+    <string name="no_root">Нет root-доступа (Magisk не выдал права)</string>
+</resources>
