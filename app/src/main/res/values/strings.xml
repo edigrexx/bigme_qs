@@ -11,6 +11,7 @@
 
     <string name="label_wifi">Wi-Fi</string>
     <string name="label_bt">Bluetooth</string>
+    <string name="label_rotate">Auto-rotate</string>
 
     <string name="no_root">No root access (denied by Magisk)</string>
 </resources>

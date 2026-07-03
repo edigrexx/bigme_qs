@@ -6,5 +6,7 @@
     <string name="preset_evening">Вечер</string>
     <string name="preset_manual">Ручной</string>
 
+    <string name="label_rotate">Автоповорот</string>
+
     <string name="no_root">Нет root-доступа (Magisk не выдал права)</string>
 </resources>

@@ -50,6 +50,7 @@ class QuickSettingActivity : Activity() {
     private lateinit var wifiText: TextView
     private lateinit var btIcon: ImageView
     private lateinit var btText: TextView
+    private lateinit var rotateIcon: ImageView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -145,11 +146,33 @@ class QuickSettingActivity : Activity() {
 
         val bt = pill(R.drawable.ic_bt_off, getString(R.string.label_bt), { toggleBt() }, { openSettings(Settings.ACTION_BLUETOOTH_SETTINGS) })
         btIcon = bt.second; btText = bt.third
-        (bt.first.layoutParams as LinearLayout.LayoutParams).apply { leftMargin = dp(7) }
+        (bt.first.layoutParams as LinearLayout.LayoutParams).apply { leftMargin = dp(7); rightMargin = dp(7) }
 
         row.addView(wifi.first)
         row.addView(bt.first)
+        row.addView(rotatePill())
         return row
+    }
+
+    /** Компактная плашка «только иконка» для авто-поворота (тап = вкл/выкл, удержание = настройки экрана). */
+    private fun rotatePill(): View {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = resources.getDrawable(R.drawable.pill_round, null)
+            isClickable = true
+            isLongClickable = true
+            contentDescription = getString(R.string.label_rotate)
+            layoutParams = LinearLayout.LayoutParams(dp(52), dp(52))
+            setOnClickListener { toggleRotate() }
+            setOnLongClickListener { openSettings(Settings.ACTION_DISPLAY_SETTINGS); true }
+        }
+        rotateIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_rotate_off)
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+        }
+        container.addView(rotateIcon)
+        return container
     }
 
     /** Плашка: фон-капсула + иконка + название со стрелкой. Тап = onTap, удержание = onHold. */
@@ -354,6 +377,12 @@ class QuickSettingActivity : Activity() {
         handler.postDelayed({ refreshConnectivity() }, 1500)
     }
 
+    private fun toggleRotate() {
+        val on = readSystem("accelerometer_rotation") == "1"
+        suExec("settings put system accelerometer_rotation ${if (on) 0 else 1}")
+        handler.postDelayed({ refreshConnectivity() }, 400)
+    }
+
     private fun openSettings(action: String) {
         try {
             startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -369,11 +398,25 @@ class QuickSettingActivity : Activity() {
         val btOn = readGlobal("bluetooth_on") != "0"
         btIcon.setImageResource(if (btOn) R.drawable.ic_bt_on else R.drawable.ic_bt_off)
         btText.text = getString(R.string.label_bt)
+
+        val rotateOn = readSystem("accelerometer_rotation") == "1"
+        rotateIcon.setImageResource(if (rotateOn) R.drawable.ic_rotate_on else R.drawable.ic_rotate_off)
     }
 
     private fun readGlobal(key: String): String {
         return try {
             val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "settings get global $key"))
+            val s = p.inputStream.bufferedReader().readText().trim()
+            p.waitFor()
+            s
+        } catch (e: Exception) {
+            "0"
+        }
+    }
+
+    private fun readSystem(key: String): String {
+        return try {
+            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "settings get system $key"))
             val s = p.inputStream.bufferedReader().readText().trim()
             p.waitFor()
             s
