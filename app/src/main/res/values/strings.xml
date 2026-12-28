@@ -13,5 +13,18 @@
     <string name="label_bt">Bluetooth</string>
     <string name="label_rotate">Auto-rotate</string>
 
+    <string name="reset">Reset</string>
+    <string name="reset_confirm">Restore the default brightness of all modes? Your own presets are kept.</string>
+
+    <string name="my_presets">My presets</string>
+    <string name="my_presets_hint">hold to edit</string>
+    <string name="preset_add">+ Save</string>
+    <string name="preset_add_first">+ Save current brightness</string>
+    <string name="preset_name">Preset %d</string>
+    <string name="preset_exists">Already saved: %s</string>
+    <string name="preset_overwrite">Store current %1$d / %2$d</string>
+    <string name="preset_rename">Rename</string>
+    <string name="preset_delete">Delete</string>
+
     <string name="no_root">No root access (denied by Magisk)</string>
 </resources>

@@ -8,5 +8,18 @@
 
     <string name="label_rotate">Автоповорот</string>
 
+    <string name="reset">Сброс</string>
+    <string name="reset_confirm">Вернуть всем режимам яркость по умолчанию? Свои пресеты останутся.</string>
+
+    <string name="my_presets">Мои пресеты</string>
+    <string name="my_presets_hint">удержание — изменить</string>
+    <string name="preset_add">+ Сохранить</string>
+    <string name="preset_add_first">+ Сохранить текущую яркость</string>
+    <string name="preset_name">Пресет %d</string>
+    <string name="preset_exists">Уже есть: %s</string>
+    <string name="preset_overwrite">Записать сюда %1$d / %2$d</string>
+    <string name="preset_rename">Переименовать</string>
+    <string name="preset_delete">Удалить</string>
+
     <string name="no_root">Нет root-доступа (Magisk не выдал права)</string>
 </resources>

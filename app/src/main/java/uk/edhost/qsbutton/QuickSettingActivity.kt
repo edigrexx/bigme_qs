@@ -1,6 +1,9 @@
 package uk.edhost.qsbutton
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.bluetooth.BluetoothAdapter
+import android.content.Context
 import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Color
@@ -12,39 +15,49 @@ import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
+import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.InputFilter
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
-import java.io.DataOutputStream
-import kotlin.math.abs
 
 /**
- * V2 «Quick Setting»: то же управление подсветкой, что и «Шторка» (TriggerActivity),
- * плюс сверху быстрые переключатели Wi-Fi и Bluetooth (тап — вкл/выкл, удержание — настройки).
- * Старый вариант (TriggerActivity) оставлен без изменений как запасной.
+ * «Quick Setting»: подсветка (режимы, ползунки, свои пресеты) и переключатели Wi-Fi / Bluetooth /
+ * автоповорота (тап — вкл/выкл, удержание — настройки).
+ *
+ * Режимы делят память с родным пунктом управления: ползунок меняет яркость выбранного режима.
+ * Свои пресеты фиксированы: ползунок их не трогает, а переводит в «Ручной».
  */
 class QuickSettingActivity : Activity() {
 
-    private var su: Process? = null
-    private var suOut: DataOutputStream? = null
+    private lateinit var root: RootShell
+    private lateinit var store: PresetStore
     private val handler = Handler(Looper.getMainLooper())
+
+    private var mode = Stock.DAY
+    private var current = Light(0, 0)
+    private val memory = Array(Stock.DEFAULTS.size) { Stock.DEFAULTS[it] }
+    private val unsaved = sortedSetOf<Int>()
+    private var touched = false
 
     private lateinit var coldBar: SeekBar
     private lateinit var warmBar: SeekBar
-    private lateinit var coldThumb: ValueThumb
-    private lateinit var warmThumb: ValueThumb
-    private val presetViews = ArrayList<TextView>()
+    private val modeViews = ArrayList<TextView>()
+    private lateinit var presetBox: LinearLayout
 
     private lateinit var wifiIcon: ImageView
     private lateinit var wifiText: TextView
@@ -58,26 +71,216 @@ class QuickSettingActivity : Activity() {
         window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
 
-        if (!hasRoot()) {
-            Toast.makeText(this, getString(R.string.no_root), Toast.LENGTH_LONG).show()
-            finish()
-            return
-        }
+        root = RootShell()
+        store = PresetStore(getSharedPreferences("presets", Context.MODE_PRIVATE))
+        loadState()
 
         setContentView(buildUi())
-
-        setBar(coldBar, coldThumb, COLD_NODE, nearestIndex(readNode(COLD_NODE)), persist = false)
-        setBar(warmBar, warmThumb, WARM_NODE, nearestIndex(readNode(WARM_NODE)), persist = false)
-        highlightPreset()
+        showLight()
+        refreshSelection()
         refreshConnectivity()
+        checkHardware()
     }
+
+    // ---------- состояние подсветки ----------
+
+    private fun loadState() {
+        mode = Stock.readMode(contentResolver)
+        current = Stock.readCurrent(contentResolver)
+        for (m in memory.indices) memory[m] = Stock.readMemory(contentResolver, m)
+
+        // Пресет ещё выбран, только если с тех пор ничего не меняли в родной панели.
+        val preset = store.items.getOrNull(store.active)
+        if (mode != Stock.MANUAL || preset?.light != current) {
+            // Там ушли с пресета в другой режим: возвращаем «Ручному» его собственную память.
+            if (preset != null && memory[Stock.MANUAL] == preset.light) remember(Stock.MANUAL, store.manual)
+            store.active = -1
+        }
+
+        if (mode == Stock.OFF) {
+            // «Выключена», но свет горит: в родной панели в этом режиме двигали ползунок.
+            if (current != Stock.DEFAULTS[Stock.OFF]) mode = Stock.MANUAL
+        } else {
+            // Память режима разошлась с тем, что горит (так делала версия 1.0): верим тому, что горит.
+            remember(mode, current)
+        }
+    }
+
+    /** Проверяет root и сверяет ползунки с тем, что реально выставлено в драйвере. */
+    private fun checkHardware() {
+        root.query("id -u; cat ${Stock.COLD_NODE} ${Stock.WARM_NODE}") { out ->
+            if (isFinishing || isDestroyed) return@query
+            if (out.firstOrNull()?.trim() != "0") {
+                Toast.makeText(this, getString(R.string.no_root), Toast.LENGTH_LONG).show()
+                finish()
+                return@query
+            }
+            if (unsaved.isNotEmpty()) save()
+            val cold = out.getOrNull(1)?.trim()?.toIntOrNull()
+            val warm = out.getOrNull(2)?.trim()?.toIntOrNull()
+            // 0/0 при ненулевых настройках — экран только что проснулся, свет ещё не зажёгся.
+            if (!touched && cold != null && warm != null && cold + warm > 0) {
+                val real = Light(Stock.nearestStep(cold), Stock.nearestStep(warm))
+                if (real != current) {
+                    current = real
+                    showLight()
+                }
+            }
+        }
+    }
+
+    private fun remember(m: Int, light: Light) {
+        if (memory[m] == light) return
+        memory[m] = light
+        unsaved.add(m)
+    }
+
+    private fun selectMode(m: Int) {
+        if (store.active != -1) {
+            store.active = -1
+            remember(Stock.MANUAL, store.manual)
+        }
+        // «Выключена» всегда значит 0/0, даже если родная панель запомнила для неё другое.
+        if (m == Stock.OFF) remember(m, Stock.DEFAULTS[m])
+        mode = m
+        applyLight(memory[m])
+    }
+
+    private fun selectPreset(index: Int) {
+        if (store.active == -1) store.manual = memory[Stock.MANUAL]
+        store.active = index
+        mode = Stock.MANUAL
+        val light = store.items[index].light
+        remember(Stock.MANUAL, light)
+        applyLight(light)
+    }
+
+    /** Ползунок или −/+. Запись настроек — отдельно, по отпусканию (save). */
+    private fun adjust(light: Light) {
+        if (light == current) return
+        touched = true
+        store.active = -1
+        if (mode == Stock.OFF) mode = Stock.MANUAL
+        remember(mode, light)
+        writeLight(light)
+        showLight()
+        refreshSelection()
+    }
+
+    private fun applyLight(light: Light) {
+        touched = true
+        writeLight(light)
+        showLight()
+        refreshSelection()
+        save()
+    }
+
+    private fun writeLight(light: Light) {
+        current = light
+        root.exec("echo ${Stock.HW[light.cold]} > ${Stock.COLD_NODE}; echo ${Stock.HW[light.warm]} > ${Stock.WARM_NODE}")
+    }
+
+    private fun save() {
+        root.exec(Stock.saveCommand(mode, current, unsaved.associateWith { memory[it] }))
+        unsaved.clear()
+    }
+
+    private fun confirmReset() {
+        dialog()
+            .setMessage(R.string.reset_confirm)
+            .setPositiveButton(R.string.reset) { _, _ ->
+                val presetActive = store.active != -1
+                if (presetActive) store.manual = Stock.DEFAULTS[Stock.MANUAL]
+                for (m in memory.indices) {
+                    if (!(presetActive && m == Stock.MANUAL)) remember(m, Stock.DEFAULTS[m])
+                }
+                applyLight(memory[mode])
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    // ---------- свои пресеты ----------
+
+    private fun addPreset() {
+        val existing = store.items.indexOfFirst { it.light == current }
+        if (existing != -1) {
+            Toast.makeText(this, getString(R.string.preset_exists, store.items[existing].name), Toast.LENGTH_SHORT).show()
+            selectPreset(existing)
+            return
+        }
+        val name = (1..PresetStore.MAX + 1).map { getString(R.string.preset_name, it) }
+            .first { n -> store.items.none { it.name == n } }
+        store.items.add(UserPreset(name, current))
+        store.save()
+        selectPreset(store.items.size - 1)
+    }
+
+    private fun editPreset(index: Int) {
+        val preset = store.items[index]
+        val actions = ArrayList<Pair<String, () -> Unit>>()
+        if (preset.light != current) {
+            actions.add(getString(R.string.preset_overwrite, current.cold, current.warm) to {
+                store.items[index] = preset.copy(light = current)
+                store.save()
+                selectPreset(index)
+            })
+        }
+        actions.add(getString(R.string.preset_rename) to { renamePreset(index) })
+        actions.add(getString(R.string.preset_delete) to { deletePreset(index) })
+        dialog()
+            .setTitle(preset.name)
+            .setItems(actions.map { it.first }.toTypedArray()) { _, i -> actions[i].second() }
+            .show()
+    }
+
+    private fun renamePreset(index: Int) {
+        val edit = EditText(this).apply {
+            setText(store.items[index].name)
+            setTextColor(Color.BLACK)
+            setSingleLine()
+            filters = arrayOf(InputFilter.LengthFilter(20))
+            selectAll()
+        }
+        val box = FrameLayout(this).apply {
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(edit)
+        }
+        val d = dialog()
+            .setTitle(R.string.preset_rename)
+            .setView(box)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                val name = edit.text.toString().trim()
+                if (name.isNotEmpty()) {
+                    store.items[index] = store.items[index].copy(name = name)
+                    store.save()
+                    refreshSelection()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+        d.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
+        d.show()
+        edit.requestFocus()
+    }
+
+    /** Яркость не меняем: если удалили выбранный пресет, его значения остаются в «Ручном». */
+    private fun deletePreset(index: Int) {
+        val active = store.active
+        store.items.removeAt(index)
+        store.save()
+        store.active = if (active == index) -1 else if (active > index) active - 1 else active
+        refreshSelection()
+    }
+
+    private fun dialog() = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Light_Dialog_Alert)
 
     // ---------- UI ----------
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun buildUi(): View {
-        val root = FrameLayout(this).apply {
+        val frame = FrameLayout(this).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             )
@@ -92,12 +295,6 @@ class QuickSettingActivity : Activity() {
                 setColor(Color.WHITE)
                 setStroke(dp(3), Color.BLACK)
                 cornerRadius = dp(24).toFloat()
-            }
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                gravity = Gravity.BOTTOM
-                setMargins(dp(10), dp(10), dp(10), dp(10))
             }
         }
 
@@ -115,21 +312,35 @@ class QuickSettingActivity : Activity() {
         // Ряд Wi-Fi / Bluetooth.
         card.addView(connectivityRow())
 
-        // Пресеты 3 + 2.
-        card.addView(presetRow(0, 3))
-        card.addView(presetRow(3, 5))
+        // Режимы: 3 + 2 и сброс, как в родной панели.
+        card.addView(modeRow(0, 3))
+        card.addView(modeRow(3, 5))
 
-        // Тёплый (солнце) сверху, Холодный (луна) снизу — как в оригинале.
-        warmBar = makeBar()
-        warmThumb = warmBar.tag as ValueThumb
-        card.addView(sliderRow(R.drawable.ic_sun, warmBar, warmThumb, WARM_NODE))
+        // Холодный (солнце) сверху, тёплый (термометр) снизу — как в родной панели.
+        coldBar = makeBar { adjust(current.copy(cold = it)) }
+        card.addView(sliderRow(R.drawable.ic_sun, coldBar) { adjust(current.copy(cold = (current.cold + it).coerceIn(0, Stock.MAX))) })
+        warmBar = makeBar { adjust(current.copy(warm = it)) }
+        card.addView(sliderRow(R.drawable.ic_warmth, warmBar) { adjust(current.copy(warm = (current.warm + it).coerceIn(0, Stock.MAX))) })
 
-        coldBar = makeBar()
-        coldThumb = coldBar.tag as ValueThumb
-        card.addView(sliderRow(R.drawable.ic_moon, coldBar, coldThumb, COLD_NODE))
+        presetBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        card.addView(presetBox)
 
-        root.addView(card)
-        return root
+        // В альбомной ориентации карточка выше экрана — пусть прокручивается.
+        frame.addView(ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(card)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.BOTTOM
+                setMargins(dp(10), dp(10), dp(10), dp(10))
+            }
+        })
+        return frame
     }
 
     // ----- connectivity row -----
@@ -208,48 +419,115 @@ class QuickSettingActivity : Activity() {
         return Triple(container, icon, text)
     }
 
-    private fun presetRow(from: Int, to: Int): View {
+    private fun modeRow(from: Int, to: Int): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(4), 0, dp(4))
         }
-        for (i in from until from + 3) {
-            if (i < to && i < PRESETS.size) {
-                val p = PRESETS[i]
-                val chip = TextView(this).apply {
-                    text = getString(p.label)
-                    textSize = 12f
-                    gravity = Gravity.CENTER
-                    setTextColor(Color.BLACK)
-                    compoundDrawablePadding = dp(2)
-                    setCompoundDrawablesWithIntrinsicBounds(0, p.iconNormal, 0, 0)
-                    isClickable = true
-                    setPadding(dp(2), dp(8), dp(2), dp(8))
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    setOnClickListener { applyPreset(p) }
-                }
-                presetViews.add(chip)
-                row.addView(chip)
-            } else {
-                row.addView(View(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-                })
-            }
+        for (m in from until to) {
+            val chip = modeChip(getString(MODES[m].label), MODES[m].iconNormal) { selectMode(m) }
+            modeViews.add(chip)
+            row.addView(chip)
         }
+        if (to == MODES.size) row.addView(modeChip(getString(R.string.reset), R.drawable.ic_reset) { confirmReset() })
         return row
     }
 
-    private fun sliderRow(iconRes: Int, bar: SeekBar, thumb: ValueThumb, node: String): View {
+    private fun modeChip(label: String, iconRes: Int, onTap: () -> Unit) = TextView(this).apply {
+        text = label
+        textSize = 12f
+        gravity = Gravity.CENTER
+        setTextColor(Color.BLACK)
+        compoundDrawablePadding = dp(2)
+        setCompoundDrawablesWithIntrinsicBounds(0, iconRes, 0, 0)
+        isClickable = true
+        setPadding(dp(2), dp(8), dp(2), dp(8))
+        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        setOnClickListener { onTap() }
+    }
+
+    private fun rebuildPresets() {
+        presetBox.removeAllViews()
+
+        presetBox.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            setPadding(dp(2), 0, dp(2), dp(6))
+            addView(caption(getString(R.string.my_presets), 14f).apply {
+                setTypeface(null, Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            if (store.items.isNotEmpty()) addView(caption(getString(R.string.my_presets_hint), 12f))
+        })
+
+        if (store.items.isEmpty()) {
+            presetBox.addView(presetTile(getString(R.string.preset_add_first), null, false).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
+                setOnClickListener { addPreset() }
+            })
+            return
+        }
+
+        val tiles = ArrayList<View>()
+        store.items.forEachIndexed { i, p ->
+            tiles.add(presetTile(p.name, "${p.light.cold} / ${p.light.warm}", i == store.active).apply {
+                setOnClickListener { selectPreset(i) }
+                setOnLongClickListener { editPreset(i); true }
+            })
+        }
+        if (tiles.size < PresetStore.MAX) {
+            tiles.add(presetTile(getString(R.string.preset_add), null, false).apply { setOnClickListener { addPreset() } })
+        }
+        for (rowTiles in tiles.chunked(3)) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (col in 0 until 3) {
+                row.addView(rowTiles.getOrNull(col) ?: View(this), LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                    setMargins(if (col == 0) 0 else dp(4), dp(3), if (col == 2) 0 else dp(4), dp(3))
+                })
+            }
+            presetBox.addView(row)
+        }
+    }
+
+    private fun presetTile(title: String, values: String?, selected: Boolean): LinearLayout {
+        val fg = if (selected) Color.WHITE else Color.BLACK
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            isClickable = true
+            setPadding(dp(6), 0, dp(6), 0)
+            background = GradientDrawable().apply {
+                setColor(if (selected) Color.BLACK else Color.WHITE)
+                setStroke(dp(1), Color.BLACK)
+                cornerRadius = dp(10).toFloat()
+            }
+            addView(caption(title, 13f, fg).apply {
+                gravity = Gravity.CENTER
+                if (values != null) setTypeface(null, Typeface.BOLD)
+            })
+            if (values != null) addView(caption(values, 12f, fg).apply { gravity = Gravity.CENTER })
+        }
+    }
+
+    private fun caption(label: String, size: Float, color: Int = Color.BLACK) = TextView(this).apply {
+        text = label
+        textSize = size
+        setTextColor(color)
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+
+    private fun sliderRow(iconRes: Int, bar: SeekBar, onStep: (Int) -> Unit): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(10), 0, dp(4))
         }
         row.addView(ImageView(this).apply { setImageResource(iconRes) })
-        row.addView(stepButton(R.drawable.ic_minus) { setBar(bar, thumb, node, bar.progress - 1) })
+        row.addView(stepButton(R.drawable.ic_minus) { onStep(-1); save() })
         bar.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         row.addView(bar)
-        row.addView(stepButton(R.drawable.ic_plus) { setBar(bar, thumb, node, bar.progress + 1) })
+        row.addView(stepButton(R.drawable.ic_plus) { onStep(1); save() })
         return row
     }
 
@@ -260,30 +538,20 @@ class QuickSettingActivity : Activity() {
         setOnClickListener { onClick() }
     }
 
-    private fun makeBar(): SeekBar = SeekBar(this).apply {
-        max = WARM_LIGHT_BW.size - 1
-        val t = ValueThumb()
-        tag = t
+    private fun makeBar(onDrag: (Int) -> Unit): SeekBar = SeekBar(this).apply {
+        max = Stock.MAX
         progressDrawable = makeTrack()
-        thumb = t
+        thumb = ValueThumb()
         thumbOffset = 0
         setBackgroundColor(Color.TRANSPARENT)
         minimumHeight = dp(50)
         setPadding(dp(16), dp(8), dp(16), dp(8))
         setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
-                if (fromUser) {
-                    t.value = progress
-                    sb.invalidate()
-                    val node = if (sb === coldBar) COLD_NODE else WARM_NODE
-                    writeNode(node, WARM_LIGHT_BW[progress])
-                    highlightPreset()
-                }
+                if (fromUser) onDrag(progress)
             }
             override fun onStartTrackingTouch(sb: SeekBar) {}
-            override fun onStopTrackingTouch(sb: SeekBar) {
-                persistSettings(coldBar.progress, warmBar.progress)
-            }
+            override fun onStopTrackingTouch(sb: SeekBar) = save()
         })
     }
 
@@ -303,37 +571,27 @@ class QuickSettingActivity : Activity() {
         return layer
     }
 
-    private fun setBar(bar: SeekBar, thumb: ValueThumb, node: String, idx: Int, persist: Boolean = true) {
-        val v = idx.coerceIn(0, WARM_LIGHT_BW.size - 1)
-        bar.progress = v
-        thumb.value = v
-        bar.invalidate()
-        writeNode(node, WARM_LIGHT_BW[v])
-        if (persist) persistSettings(coldBar.progress, warmBar.progress)
-        highlightPreset()
-    }
-
-    private fun applyPreset(p: Preset) {
-        if (!p.applies) return
-        setBar(coldBar, coldThumb, COLD_NODE, p.cold, persist = false)
-        setBar(warmBar, warmThumb, WARM_NODE, p.warm, persist = false)
-        persistSettings(p.cold, p.warm)
-        highlightPreset()
-    }
-
-    private fun highlightPreset() {
-        val cold = coldBar.progress
-        val warm = warmBar.progress
-        var matched = PRESETS.indexOfFirst { it.applies && it.cold == cold && it.warm == warm }
-        if (matched == -1) matched = PRESETS.indexOfFirst { !it.applies }
-        for (i in presetViews.indices) {
-            val sel = i == matched
-            presetViews[i].setCompoundDrawablesWithIntrinsicBounds(
-                0, if (sel) PRESETS[i].iconChecked else PRESETS[i].iconNormal, 0, 0
-            )
-            presetViews[i].setTypeface(null, if (sel) Typeface.BOLD else Typeface.NORMAL)
+    private fun showLight() {
+        for ((bar, step) in listOf(coldBar to current.cold, warmBar to current.warm)) {
+            bar.progress = step
+            (bar.thumb as ValueThumb).value = step
+            bar.invalidate()
         }
     }
+
+    /** Подсвечивает выбранный режим или пресет. E-ink не любит лишних перерисовок, поэтому только при смене. */
+    private fun refreshSelection() {
+        val shown = Triple(mode, store.active, store.items.toList())
+        if (shown == shownSelection) return
+        shownSelection = shown
+        modeViews.forEachIndexed { m, view ->
+            val sel = store.active == -1 && m == mode
+            view.setCompoundDrawablesWithIntrinsicBounds(0, if (sel) MODES[m].iconChecked else MODES[m].iconNormal, 0, 0)
+            view.setTypeface(null, if (sel) Typeface.BOLD else Typeface.NORMAL)
+        }
+        rebuildPresets()
+    }
+    private var shownSelection: Triple<Int, Int, List<UserPreset>>? = null
 
     private inner class ValueThumb : Drawable() {
         var value: Int = 0
@@ -366,22 +624,29 @@ class QuickSettingActivity : Activity() {
     // ---------- connectivity logic (root) ----------
 
     private fun toggleWifi() {
-        val on = readGlobal("wifi_on") != "0"
-        suExec("svc wifi ${if (on) "disable" else "enable"}")
-        handler.postDelayed({ refreshConnectivity() }, 1500)
+        root.exec("svc wifi ${if (wifiOn()) "disable" else "enable"}")
+        refreshLater(1500, 5000)
     }
 
     private fun toggleBt() {
-        val on = readGlobal("bluetooth_on") != "0"
-        suExec("svc bluetooth ${if (on) "disable" else "enable"}")
-        handler.postDelayed({ refreshConnectivity() }, 1500)
+        root.exec("svc bluetooth ${if (btOn()) "disable" else "enable"}")
+        refreshLater(1500, 4000)
     }
 
     private fun toggleRotate() {
-        val on = readSystem("accelerometer_rotation") == "1"
-        suExec("settings put system accelerometer_rotation ${if (on) 0 else 1}")
-        handler.postDelayed({ refreshConnectivity() }, 400)
+        root.exec("settings put system accelerometer_rotation ${if (rotateOn()) 0 else 1}")
+        refreshLater(400)
     }
+
+    private fun refreshLater(vararg delays: Long) {
+        for (d in delays) handler.postDelayed({ refreshConnectivity() }, d)
+    }
+
+    private fun wifiOn() = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).isWifiEnabled
+
+    private fun btOn() = BluetoothAdapter.getDefaultAdapter()?.isEnabled == true
+
+    private fun rotateOn() = Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 1
 
     private fun openSettings(action: String) {
         try {
@@ -391,155 +656,38 @@ class QuickSettingActivity : Activity() {
     }
 
     private fun refreshConnectivity() {
-        val wifiOn = readGlobal("wifi_on") != "0"
-        wifiIcon.setImageResource(if (wifiOn) R.drawable.ic_wifi_on else R.drawable.ic_wifi_off)
-        wifiText.text = if (wifiOn) (wifiSsid() ?: getString(R.string.label_wifi)) else getString(R.string.label_wifi)
-
-        val btOn = readGlobal("bluetooth_on") != "0"
-        btIcon.setImageResource(if (btOn) R.drawable.ic_bt_on else R.drawable.ic_bt_off)
-        btText.text = getString(R.string.label_bt)
-
-        val rotateOn = readSystem("accelerometer_rotation") == "1"
-        rotateIcon.setImageResource(if (rotateOn) R.drawable.ic_rotate_on else R.drawable.ic_rotate_off)
+        val wifi = wifiOn()
+        wifiIcon.setImageResource(if (wifi) R.drawable.ic_wifi_on else R.drawable.ic_wifi_off)
+        if (wifi) showSsid() else wifiText.text = getString(R.string.label_wifi)
+        btIcon.setImageResource(if (btOn()) R.drawable.ic_bt_on else R.drawable.ic_bt_off)
+        rotateIcon.setImageResource(if (rotateOn()) R.drawable.ic_rotate_on else R.drawable.ic_rotate_off)
     }
 
-    private fun readGlobal(key: String): String {
-        return try {
-            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "settings get global $key"))
-            val s = p.inputStream.bufferedReader().readText().trim()
-            p.waitFor()
-            s
-        } catch (e: Exception) {
-            "0"
-        }
-    }
-
-    private fun readSystem(key: String): String {
-        return try {
-            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "settings get system $key"))
-            val s = p.inputStream.bufferedReader().readText().trim()
-            p.waitFor()
-            s
-        } catch (e: Exception) {
-            "0"
-        }
-    }
-
-    /** Имя текущей Wi-Fi-сети из dumpsys (или null). */
-    private fun wifiSsid(): String? {
-        return try {
-            val p = Runtime.getRuntime().exec(
-                arrayOf("su", "-c", "dumpsys wifi | grep -m1 'mWifiInfo SSID:'")
-            )
-            val line = p.inputStream.bufferedReader().readText()
-            p.waitFor()
-            val start = line.indexOf('"')
-            val end = line.indexOf('"', start + 1)
-            if (start in 0 until end) {
-                val ssid = line.substring(start + 1, end)
-                if (ssid.isBlank() || ssid.contains("unknown", true)) null else ssid
-            } else null
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    // ---------- root ----------
-
-    private fun hasRoot(): Boolean {
-        return try {
-            su = Runtime.getRuntime().exec("su")
-            suOut = DataOutputStream(su!!.outputStream)
-            suOut!!.writeBytes("id\n")
-            suOut!!.flush()
-            true
-        } catch (e: Exception) {
-            false
-        }
-    }
-
-    private fun suExec(cmd: String) {
-        val out = suOut ?: return
-        try {
-            out.writeBytes("$cmd\n")
-            out.flush()
-        } catch (_: Exception) {}
-    }
-
-    private fun writeNode(node: String, value: Int) {
-        suExec("echo $value > $node")
-    }
-
-    private fun persistSettings(coldIdx: Int, warmIdx: Int) {
-        val out = suOut ?: return
-        val coldHw = WARM_LIGHT_BW[coldIdx]
-        val warmHw = WARM_LIGHT_BW[warmIdx]
-        try {
-            out.writeBytes("settings put system ColdValue $coldIdx\n")
-            out.writeBytes("settings put system WarmValue $warmIdx\n")
-            out.writeBytes("settings put system screen_brightness_cold $coldHw\n")
-            out.writeBytes("settings put system screen_brightness_warm $warmHw\n")
-            out.writeBytes("settings put system LightMode 4\n")
-            out.flush()
-        } catch (_: Exception) {}
-    }
-
-    private fun readNode(node: String): Int {
-        return try {
-            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "cat $node"))
-            val s = p.inputStream.bufferedReader().readText().trim()
-            p.waitFor()
-            s.toIntOrNull() ?: 0
-        } catch (e: Exception) {
-            0
+    /** Имя сети берём из dumpsys: обычным приложениям Android отдаёт его только с доступом к геолокации. */
+    private fun showSsid() {
+        root.query("dumpsys wifi | grep -m1 'mWifiInfo SSID:'") { out ->
+            if (isDestroyed) return@query
+            val ssid = out.firstOrNull().orEmpty().substringAfter('"', "").substringBefore('"')
+            wifiText.text = if (ssid.isBlank() || !wifiOn()) getString(R.string.label_wifi) else ssid
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
         handler.removeCallbacksAndMessages(null)
-        try {
-            suOut?.writeBytes("exit\n")
-            suOut?.flush()
-            suOut?.close()
-        } catch (_: Exception) {}
-        try { su?.destroy() } catch (_: Exception) {}
+        root.close()
     }
 
-    companion object {
-        private const val COLD_NODE =
-            "/sys/devices/platform/11009000.i2c2/i2c-2/2-0036/lm3630a_cold_light"
-        private const val WARM_NODE =
-            "/sys/devices/platform/11009000.i2c2/i2c-2/2-0036/lm3630a_warm_light"
+    private class Mode(val label: Int, val iconNormal: Int, val iconChecked: Int)
 
-        private val WARM_LIGHT_BW = intArrayOf(
-            0, 10, 20, 30, 40, 50, 60, 70, 80, 90,
-            102, 108, 114, 120, 126, 132, 138, 144, 150, 156,
-            162, 168, 174, 175, 177, 178, 178, 179, 180, 181,
-            182, 183, 184, 185, 186, 187, 188
-        )
-
-        private fun nearestIndex(hw: Int): Int {
-            var best = 0
-            var bestDiff = Int.MAX_VALUE
-            for (i in WARM_LIGHT_BW.indices) {
-                val d = abs(WARM_LIGHT_BW[i] - hw)
-                if (d < bestDiff) { bestDiff = d; best = i }
-            }
-            return best
-        }
-
-        private data class Preset(
-            val label: Int, val iconNormal: Int, val iconChecked: Int,
-            val cold: Int, val warm: Int, val applies: Boolean = true
-        )
-
-        private val PRESETS = listOf(
-            Preset(R.string.preset_off, R.drawable.ic_off, R.drawable.ic_off_on, 0, 0),
-            Preset(R.string.preset_day, R.drawable.ic_day, R.drawable.ic_day_on, 22, 0),
-            Preset(R.string.preset_night, R.drawable.ic_night, R.drawable.ic_night_on, 20, 10),
-            Preset(R.string.preset_evening, R.drawable.ic_bed, R.drawable.ic_bed_on, 15, 10),
-            Preset(R.string.preset_manual, R.drawable.ic_manual, R.drawable.ic_manual_on, -1, -1, applies = false)
+    private companion object {
+        /** Порядок совпадает с номерами режимов в Stock. */
+        val MODES = listOf(
+            Mode(R.string.preset_off, R.drawable.ic_off, R.drawable.ic_off_on),
+            Mode(R.string.preset_day, R.drawable.ic_day, R.drawable.ic_day_on),
+            Mode(R.string.preset_night, R.drawable.ic_night, R.drawable.ic_night_on),
+            Mode(R.string.preset_evening, R.drawable.ic_bed, R.drawable.ic_bed_on),
+            Mode(R.string.preset_manual, R.drawable.ic_manual, R.drawable.ic_manual_on)
         )
     }
 }
